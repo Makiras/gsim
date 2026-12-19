@@ -5,92 +5,159 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
-  contents: write
+  contents: read
+
+# Keep master serialized from version selection to publication. PRs run independently.
+concurrency:
+  group: gsim-release-${{ github.event_name == 'push' && 'master' || github.run_id }}
+  queue: max
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/version.py
+
   build:
-    name: Build gsim
+    name: Build gsim (${{ matrix.target.name }}, Clang ${{ matrix.llvm }})
+    needs: version
+    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
     strategy:
       fail-fast: false
       matrix:
-        llvm-version:
-          - 21.1.8
-          - 19.1.7
-        os:
-          - ubuntu-latest
-          - ubuntu-26.04-arm
-    runs-on: ${{ matrix.os }}
+        llvm: ['21.1.8', '19.1.7']
+        target:
+          - {name: x86-64, runner: ubuntu-24.04}
+          - {name: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.target.runner }}
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LLVM: ${{ matrix.llvm }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          submodules: false
-
-      - name: Install dependencies
+      - name: Install Jammy toolchain
         run: |
-          sudo ENABLE_STATIC=true ./scripts/install-dependencies.sh
-
-      - name: Install LLVM toolchain
-        uses: KyleMayes/install-llvm-action@v2
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git zstd
+          curl -fsSL --retry 4 https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc
+          echo '8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  /usr/share/keyrings/llvm.asc' | sha256sum -c -
+          major=${LLVM%%.*}
+          echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-$major main" > /etc/apt/sources.list.d/llvm.list
+          apt-get update -qq
+          apt-get install -y --no-install-recommends "clang-$major" "lld-$major" g++ make m4 \
+            xz-utils bzip2 perl bison flex libfl-dev zlib1g-dev python3-venv
+          if [[ $(uname -m) == x86_64 ]]; then apt-get install -y --no-install-recommends qemu-user; fi
+      - uses: actions/checkout@v7
         with:
-          version: ${{ matrix.llvm-version }}
-
-      - name: Build gsim & verify
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: build/release/deps
+          key: jammy-${{ runner.arch }}-clang${{ matrix.llvm }}-${{ hashFiles('scripts/release/compile.sh') }}
+      - name: Build optimized CLI
+        run: bash scripts/release/compile.sh "$VERSION" "$LLVM"
+      - name: Package and verify wheel
+        if: matrix.llvm == '21.1.8'
         run: |
-          # Build
-          make -j"$(nproc)" STATIC=1 build-gsim
-          # Rename to include compiler / arch info
-          GSIM_BIN=./build/gsim/gsim-clang${{ matrix.llvm-version }}-${{ runner.arch }}
-          mv ./build/gsim/gsim $GSIM_BIN
-          echo "GSIM_BIN=$GSIM_BIN" > $GITHUB_ENV
-          # Verify fully static binary: ldd prints "not a dynamic executable" for static binaries
-          ldd $GSIM_BIN 2>&1 | tee /dev/stderr | grep -q "not a dynamic executable"
-          # Verify gsim runs and prints help message
-          $GSIM_BIN -h >/dev/null
-          # Verify standalone --trace-fst emits embedded support files without include/gsimFst.h on disk
-          tmpdir="$(mktemp -d)"
-          mv include/gsimFst.h "$tmpdir/gsimFst.h.orig"
-          $GSIM_BIN --trace-fst --dir "$tmpdir/out" test/fst-custom-timestamp.fir >/dev/null
-          cmp -s "$tmpdir/gsimFst.h.orig" "$tmpdir/out/gsimFst.h"
-          test -s "$tmpdir/out/gsim_fst_impl.cpp"
-          mv "$tmpdir/gsimFst.h.orig" include/gsimFst.h
-          rm -rf "$tmpdir"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
+          python3 -m venv build/tools
+          source build/tools/bin/activate
+          python -m pip install wheel==0.48.0 auditwheel==6.8.2 twine==6.2.0
+          python scripts/release/package.py "$VERSION"
+          bash scripts/release/smoke.sh "$VERSION" --wheel
+      - name: Verify native CLI
+        if: matrix.llvm == '19.1.7'
+        run: bash scripts/release/smoke.sh "$VERSION"
+      - uses: actions/upload-artifact@v7
         with:
-          name: gsim-clang${{ matrix.llvm-version }}-${{ runner.arch }}
-          path: ${{ env.GSIM_BIN }}
+          name: gsim-clang${{ matrix.llvm }}-${{ runner.arch }}
+          path: build/release/dist/*
+          if-no-files-found: error
 
   release:
-    name: Release on master
-    needs: build
+    needs: [version, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: release-${{ github.ref }}
-      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Download built artifact
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          pattern: gsim-*
+          pattern: gsim-clang*
+          path: assets
           merge-multiple: true
-
-      - name: Set release info
-        id: release_info
+      - name: Check release set and tag the tested commit
         run: |
-          echo "date=$(date -u +%Y-%m-%d)" >> $GITHUB_OUTPUT
-          echo "sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+          cd assets
+          files=(gsim-clang{19.1.7,21.1.8}-{X64,ARM64} xs_gsim-"$VERSION"-py3-none-manylinux_2_35_{x86_64,aarch64}.whl)
+          actual=(*)
+          test "${#actual[@]}" = "${#files[@]}"
+          sha256sum "${files[@]}" > SHA256SUMS
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+      - uses: softprops/action-gh-release@v3
         with:
           target_commitish: ${{ github.sha }}
-          tag_name: master-${{ steps.release_info.outputs.date }}-${{ steps.release_info.outputs.sha }}
-          name: gsim ${{ steps.release_info.outputs.date }} ${{ steps.release_info.outputs.sha }}
-          body: ${{ github.event.head_commit.message }}
-          files: |
-            gsim*
+          tag_name: ${{ env.TAG }}
+          name: GSIM ${{ env.TAG }} (Linux x86-64 and AArch64)
+          prerelease: ${{ !startsWith(env.TAG, 'v') }}
+          make_latest: ${{ startsWith(env.TAG, 'v') }}
+          body: |
+            Requires glibc 2.35+ and the system C++ runtime. X64 requires x86-64-v3 CPU and OS support.
+
+            ${{ github.event.head_commit.message }}
+          files: assets/*
+          fail_on_unmatched_files: true
+      - uses: actions/upload-artifact@v7
+        if: startsWith(env.TAG, 'v')
+        with:
+          name: verified-release
+          path: assets/*
+          if-no-files-found: error
+
+  pypi:
+    needs: [version, release]
+    if: startsWith(needs.version.outputs.tag, 'v')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/xs-gsim/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-release
+          path: assets
+      - name: Verify the exact GitHub Release wheels
+        run: |
+          (cd assets && sha256sum --check SHA256SUMS)
+          mkdir dist
+          cp assets/*.whl dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
