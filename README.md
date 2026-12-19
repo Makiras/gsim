@@ -2,37 +2,6 @@
 
 GSIM accepts chirrtl, and compiles it to C++
 
-## Install the Linux CLI (x86-64 and AArch64)
-
-```sh
-python3 -m pip install xs-gsim
-gsim --version
-gsim --dir out design.fir
-```
-
-Both wheels target `manylinux_2_35`: glibc 2.35+ and the system C++ runtime.
-The **x86-64 build requires x86-64-v3** CPU and OS support. pip only checks
-the `x86_64` platform tag, so it can install the wheel on older CPUs. GSIM
-checks before startup and prints a diagnostic. Build from source on those hosts.
-The AArch64 build targets Armv8-A.
-
-The wheels install the same Clang 21 executable as the corresponding
-[GitHub Release](https://github.com/OpenXiangShan/gsim/releases). GMP and
-jemalloc are linked statically; the C and C++ runtimes are linked dynamically.
-No Python bindings or compiler are needed to run the installed command.
-
-## Releases
-
-Ordinary pushes to `master` produce GitHub prereleases named
-`master-YYYY-MM-DD-<sha>`. To release a stable version, apply one of
-`release:patch`, `release:minor` or `release:major` before merging a PR.
-The first release is `v0.1.0`. Later releases bump the selected component of
-the latest stable version on master. Only stable wheels go to PyPI; pin them
-with e.g. `xs-gsim==0.1.0`. GitHub also provides Clang 19 builds and SHA256SUMS.
-
-Before the first release, create the three labels and configure PyPI Trusted
-Publishing for `xs-gsim`, workflow `build-release.yml`, environment `pypi`.
-
 ## Prerequisites
 
 + Install [GMP](https://gmplib.org/), [clang 19(+)](https://clang.llvm.org/).
@@ -50,6 +19,8 @@ Publishing for `xs-gsim`, workflow `build-release.yml`, environment `pypi`.
 
 ## Usage
 
++ Linux releases require glibc 2.35+ and the system C++ runtime. The `x86_64` wheel requires **x86-64-v3** (pip cannot check CPU features); the `aarch64` wheel targets Armv8-A.
++ Install a downloaded wheel with `python3 -m pip install ./xs_gsim-<version>-py3-none-manylinux_2_35_<arch>.whl` and run `gsim --help`.
 + Run `make build-gsim` to build GSIM
 + Build a static binary locally with `make STATIC=1 build-gsim`.
 + Run `build/gsim/gsim $(chirrtl-file)` to compile chirrtl to C++

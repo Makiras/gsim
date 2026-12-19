@@ -1,6 +1,5 @@
-"""Resolve a master snapshot or the release requested by a merged PR."""
+"""Only a merged master PR with one release label requests a stable version."""
 
-from datetime import datetime, timezone
 import json
 import os
 import re
@@ -8,80 +7,42 @@ import subprocess
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
-
-
-def release_label(pr):
-    labels = {label["name"] for label in pr["labels"]}
-    selected = labels & {"release:major", "release:minor", "release:patch"}
-    if len(selected) > 1:
-        raise SystemExit(f"Choose at most one release label: {sorted(selected)}")
-    return selected.pop().split(":")[1] if selected else None
-
-
-def merged_label(sha, prs):
-    merged = [
-        pr for pr in prs
-        if pr["merged_at"] and pr["base"]["ref"] == "master" and pr["merge_commit_sha"] == sha
-    ]
-    if len(merged) > 1:
-        raise SystemExit(f"Multiple merged PRs for {sha}")
-    return release_label(merged[0]) if merged else None
-
-
-def next_version(sha, bump):
-    # Only count stable versions on master's first-parent line. A delayed run
-    # must never apply a new version to an ancestor of a newer release.
-    history = git("rev-list", "--first-parent", "origin/master").splitlines()
-    positions = {commit: i for i, commit in enumerate(history)}
-    if sha not in positions:
-        raise SystemExit("Release commit is not on master")
-    versions = {}
-    # Dereference annotated tags as well as lightweight ones in one git call.
-    fmt = "%(refname:strip=2) %(objectname) %(*objectname)"
-    for line in git("for-each-ref", f"--format={fmt}", "refs/tags/v*").splitlines():
-        tag, *objects = line.split()
-        target = objects[-1]
-        match = re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag)
-        if match and target in positions:
-            versions[tuple(map(int, match.groups()))] = target
-    if not versions:
-        return "0.1.0"
-    latest = max(versions)
-    if positions[versions[latest]] <= positions[sha]:
-        raise SystemExit("This commit or a newer one is already tagged")
-    major, minor, patch = latest
-    return {
-        "major": f"{major + 1}.0.0",
-        "minor": f"{major}.{minor + 1}.0",
-        "patch": f"{major}.{minor}.{patch + 1}",
-    }[bump]
+    return subprocess.check_output(["git", *args], text=True).splitlines()
 
 
 def resolve():
     sha = os.environ["GITHUB_SHA"]
-    if git("rev-parse", "HEAD") != sha:
-        raise SystemExit("Checkout does not match the event commit")
-    dev = f"0.0.0.dev{os.environ['GITHUB_RUN_NUMBER']}+g{sha[:7]}"
-    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+    if os.environ["GITHUB_EVENT_NAME"] == "push":
+        url = f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{sha}/pulls"
+        prs = [p for p in json.loads(subprocess.check_output(["gh", "api", url]))
+               if p["merged_at"] and p["base"]["ref"] == "master" and p["merge_commit_sha"] == sha]
+        if not prs:
+            return
+        pr, = prs
+    elif os.environ["GITHUB_EVENT_NAME"] == "pull_request":
         with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-            release_label(json.load(event)["pull_request"])
-        return dev, ""
-    if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF"] != "refs/heads/master":
-        raise SystemExit("Only master pushes can release")
-    url = f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{sha}/pulls"
-    prs = json.loads(subprocess.check_output(["gh", "api", url]))
-    bump = merged_label(sha, prs)
-    if bump:
-        version = next_version(sha, bump)
-        return version, f"v{version}"
-    date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)), timezone.utc)
-    return dev, f"master-{date:%Y-%m-%d}-{sha[:7]}"
+            pr = json.load(event)["pull_request"]
+    else:
+        return
+
+    labels = {label["name"] for label in pr["labels"]} & {"release:major", "release:minor", "release:patch"}
+    if len(labels) > 1:
+        raise SystemExit("Choose only one release label")
+    if not labels or os.environ["GITHUB_EVENT_NAME"] != "push":
+        return
+
+    for tag in git("tag", "--merged", "origin/master", "--sort=-version:refname", "-l", "v*"):
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            continue
+        if git("rev-list", "-1", tag) == [sha]:
+            return tag[1:]  # Retry the same version after a partial publish.
+        subprocess.run(["git", "merge-base", "--is-ancestor", tag, sha], check=True)
+        major, minor, patch = map(int, tag[1:].split("."))
+        return {"release:major": f"{major+1}.0.0", "release:minor": f"{major}.{minor+1}.0",
+                "release:patch": f"{major}.{minor}.{patch+1}"}[labels.pop()]
+    return "0.1.0"
 
 
 if __name__ == "__main__":
-    version, tag = resolve()
-    print(f"GSIM {version}, tag: {tag or '(PR build)'}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"version={version}", file=output)
-        print(f"tag={tag}", file=output)
+        print(f"stable={resolve() or ''}", file=output)
