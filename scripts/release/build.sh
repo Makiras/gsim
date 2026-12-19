@@ -32,9 +32,10 @@ build_dep() (
 )
 
 if [[ ! -f $prefix/lib/libgmp.a || ! -f $prefix/lib/libjemalloc.a ]]; then
-  # Let GMP dispatch to its own assembly implementations on x86.
+  # GMP runs compiler probes without LDFLAGS. Keep -fno-pie out of its probes
+  # and let the fat library select its own assembly implementations on x86.
   build_dep https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz \
-    a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 "$flags" "${gmp[@]}"
+    a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 -O3 "${gmp[@]}"
   build_dep https://github.com/jemalloc/jemalloc/releases/download/5.4.0/jemalloc-5.4.0.tar.bz2 \
     200776fac271093e7c2f21edd6d62657ecd2be578d9328633f2a86bfa6ef4f1d "$flags -march=$arch" "${jemalloc[@]}"
 fi

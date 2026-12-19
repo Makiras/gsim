@@ -9,6 +9,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 python3 -m venv "$tmp/tools"
 export PATH="$tmp/tools/bin:$PATH"
+export PIP_NO_CACHE_DIR=1
 python -m pip install wheel==0.48.0 auditwheel==6.8.2
 
 info=$tmp/stage/$name.dist-info

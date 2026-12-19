@@ -20,7 +20,7 @@ GSIM accepts chirrtl, and compiles it to C++
 ## Usage
 
 + Linux releases require glibc 2.35+ and the system C++ runtime. The `x86_64` wheel requires **x86-64-v3** (pip cannot check CPU features); the `aarch64` wheel targets Armv8-A.
-+ Install a downloaded wheel with `python3 -m pip install ./xs_gsim-<version>-py3-none-manylinux_2_35_<arch>.whl` and run `gsim --help`.
++ To install a downloaded wheel, run `python3 -m pip install --no-index --find-links=. xs-gsim` in its directory, then `gsim --help`.
 + Run `make build-gsim` to build GSIM
 + Build a static binary locally with `make STATIC=1 build-gsim`.
 + Run `build/gsim/gsim $(chirrtl-file)` to compile chirrtl to C++

@@ -21,6 +21,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      version: ${{ steps.version.outputs.version }}
       stable: ${{ steps.version.outputs.stable }}
     steps:
       - uses: actions/checkout@v7
@@ -51,7 +52,7 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: ${{ needs.version.outputs.stable || (github.event_name != 'push' && format('0.0.0.dev{0}', github.run_number)) || '' }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -73,13 +74,12 @@ jobs:
 
       - name: Build gsim & verify
         run: |
-          version=${VERSION:-${GITHUB_SHA::7}}
-          bash scripts/release/build.sh "$version"
+          bash scripts/release/build.sh "$VERSION"
           GSIM_BIN=gsim-clang${{ matrix.llvm.version }}-${{ runner.arch }}
           mv build/gsim/gsim "$GSIM_BIN"
           echo "GSIM_BIN=$GSIM_BIN" >> "$GITHUB_ENV"
           "./$GSIM_BIN" -h >/dev/null
-          "./$GSIM_BIN" --version | grep -F "GSIM: $version  Allocator:jemalloc"
+          "./$GSIM_BIN" --version | grep -F "GSIM: $VERSION  Allocator:jemalloc"
           "./$GSIM_BIN" --parse-only test/signed-head.fir >/dev/null
           # Exercise standalone FST generation without the source header on disk.
           tmpdir="$(mktemp -d)"
@@ -91,7 +91,7 @@ jobs:
           rm -rf "$tmpdir"
 
       - name: Package and test the CLI wheel
-        if: matrix.llvm.wheel && env.VERSION != ''
+        if: matrix.llvm.wheel && (github.event_name != 'push' || needs.version.outputs.stable)
         run: bash scripts/release/wheel.sh "$GSIM_BIN" "$VERSION"
 
       - name: Upload artifact
@@ -154,12 +154,11 @@ jobs:
         run: |
           wheels=(xs_gsim-"$VERSION"-py3-none-manylinux_2_35_{x86_64,aarch64}.whl)
           sha256sum gsim-clang* "${wheels[@]}" > SHA256SUMS
-          if gh release view "v$VERSION" >/dev/null 2>&1; then
-            test "$(gh api "repos/$GH_REPO/commits/v$VERSION" --jq .sha)" = "$GITHUB_SHA"
-          else
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes \
               gsim-clang* "${wheels[@]}" SHA256SUMS
           fi
+          test "$(gh api "repos/$GH_REPO/commits/v$VERSION" --jq .sha)" = "$GITHUB_SHA"
 
   pypi:
     needs: [version, stable]
