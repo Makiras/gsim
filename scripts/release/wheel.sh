@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Install the exact native executable through the wheel's scripts directory.
 set -euo pipefail
-binary=$PWD/$1
+binary=$1
 version=$2
+licenses=$3
+if ! "$binary" --version | grep -F "GSIM: $version  " >/dev/null; then
+  echo 'GSIM version mismatch. Use a clean BUILD_DIR for a different version.' >&2
+  exit 1
+fi
 name=xs_gsim-$version
 arch=$(uname -m)
 tmp=$(mktemp -d)
@@ -14,7 +19,7 @@ python -m pip install wheel==0.48.0 auditwheel==6.8.2
 
 info=$tmp/stage/$name.dist-info
 mkdir -p "$info"
-cp -R build/deps/licenses "$info/"
+cp -R "$licenses" "$info/"
 install -Dm755 "$binary" "$tmp/stage/$name.data/scripts/gsim"
 cat > "$info/WHEEL" <<EOF
 Wheel-Version: 1.0
